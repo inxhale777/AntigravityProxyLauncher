@@ -11,8 +11,9 @@ The launcher routes the Antigravity / Gemini desktop apps through a proxy of you
 - **No activation screen.** Upstream asks for a code obtained through the author's WeChat account.
 - **No update checks by default.** The app makes no requests to GitHub about new versions. If you turn *Check for updates* on in Settings, it checks this fork.
 - **Apple Silicon only.** Releases are arm64 builds.
+- **Fix for the trust bundle, ported from upstream v2.8.3.** On Macs without `/etc/ssl/cert.pem` (no Xcode Command Line Tools or Homebrew), v2.8.0 could write a broken `combined_ca.pem`, and the patched app then failed with `x509: certificate signed by unknown authority`.
 
-Nothing else was changed: proxy injection, the repair flow and model routing are upstream code.
+Proxy injection, the repair flow and model routing are otherwise upstream code.
 
 ## Install
 
