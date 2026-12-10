@@ -258,8 +258,16 @@ final class PatchService {
             export DYLD_INSERT_LIBRARIES="$SCRIPT_DIR/libAntigravityTun.dylib"
             export ANTIGRAVITY_CONFIG="$HOME/.config/antigravity/proxy_config.json"
             # Trust MITM proxy CA bundle for Go binaries and Node.js
+            # SSL_CERT_FILE replaces Go's entire trust store. Export it only when the bundle
+            # holds a full set of system roots: a partial one makes every real HTTPS request
+            # fail with "x509: certificate signed by unknown authority".
             if [ -f "$HOME/.config/antigravity/combined_ca.pem" ]; then
-                export SSL_CERT_FILE="$HOME/.config/antigravity/combined_ca.pem"
+                # grep -c prints 0 and exits 1 when nothing matches; `|| echo 0` would print a second 0.
+                CA_COUNT=$(grep -c 'BEGIN CERTIFICATE' "$HOME/.config/antigravity/combined_ca.pem" 2>/dev/null | head -n 1)
+                CA_COUNT=${CA_COUNT:-0}
+                if [ "$CA_COUNT" -ge \(FileSystemPaths.minimumSystemRootCount) ]; then
+                    export SSL_CERT_FILE="$HOME/.config/antigravity/combined_ca.pem"
+                fi
             fi
             if [ -f "$HOME/.config/antigravity/goproxy_ca.pem" ]; then
                 export NODE_EXTRA_CA_CERTS="$HOME/.config/antigravity/goproxy_ca.pem"

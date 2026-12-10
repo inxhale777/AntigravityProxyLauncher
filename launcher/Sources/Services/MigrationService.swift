@@ -1,6 +1,10 @@
 import Foundation
 
 struct MigrationService {
+    /// The first migration copies the whole profile, which can be gigabytes on a slow
+    /// disk. The default 30s command timeout would cut it off and fail the repair.
+    private static let copyTimeout: TimeInterval = 30 * 60
+
     func migrateSandboxData() throws {
         switch FileSystemPaths.activeApp {
         case .antigravity, .antigravityIDE:
@@ -23,7 +27,8 @@ struct MigrationService {
         for source in sources {
             _ = try CommandRunner.run(
                 "/usr/bin/rsync",
-                ["-av", "--update", source.path + "/", destination.path + "/"]
+                ["-av", "--update", source.path + "/", destination.path + "/"],
+                timeout: Self.copyTimeout
             )
         }
 

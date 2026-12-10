@@ -142,13 +142,15 @@ final class LaunchService {
 
     // MARK: - Combined CA bundle management
 
-    /// Validate a combined CA bundle: must exist and contain at least 2 certificates
-    /// (the system roots plus the goproxy CA). A stale/partial bundle that only contains
-    /// the goproxy CA must never be trusted.
+    /// Serializes validation and rebuild: the startup prewarm and a launch can both
+    /// get here, and concurrent rebuilds would run `security` twice for nothing.
+    private static let caBundleLock = NSLock()
+
+    /// A combined CA bundle is valid only when it holds a full set of system roots plus
+    /// the goproxy CA. A partial file (the goproxy CA alone, or a few user certificates)
+    /// must never be trusted: `SSL_CERT_FILE` replaces Go's whole trust store.
     private func combinedBundleIsValid(_ path: String) -> Bool {
-        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return false }
-        let count = content.components(separatedBy: "-----BEGIN CERTIFICATE-----").count - 1
-        return count >= 2
+        FileSystemPaths.certificateCount(inFileAt: path) >= FileSystemPaths.minimumSystemRootCount
     }
 
     /// Ensure a valid combined CA bundle (system root CAs + goproxy CA) exists.
@@ -165,70 +167,65 @@ final class LaunchService {
     /// Every resolution step is logged so field issues can be diagnosed from the Launcher log
     /// (which source supplied the roots, how many certs, and whether the bundle is valid).
     private func ensureCombinedCABundle() -> String? {
+        Self.caBundleLock.lock()
+        defer { Self.caBundleLock.unlock() }
+
         let caCertPath = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/antigravity/goproxy_ca.pem").path
         let combinedCAPath = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/antigravity/combined_ca.pem").path
 
-        // Only regenerate when the bundle is missing or invalid. We never reuse a partial bundle
-        // just because its mtime is newer than the goproxy CA.
+        // Only regenerate when the bundle is missing or incomplete. We never reuse a partial
+        // bundle just because its mtime is newer than the goproxy CA.
         let needRegen = !FileManager.default.fileExists(atPath: combinedCAPath)
             || !combinedBundleIsValid(combinedCAPath)
         if needRegen {
-            log.info("[Launch] Combined CA bundle missing or invalid; (re)generating (path=\(combinedCAPath))")
+            log.info("[Launch] Combined CA bundle missing or incomplete; (re)generating (path=\(combinedCAPath))")
         }
 
         if needRegen, let goproxyCA = try? String(contentsOfFile: caCertPath, encoding: .utf8) {
-            // Collect system root CAs from as many sources as possible, in priority order:
-            //   1. /etc/ssl/cert.pem            (Homebrew / Xcode CLT; absent on clean Macs)
-            //   2. System keychain roots        (every macOS, clean or otherwise)
-            //   3. Login keychain roots         (user-installed / enterprise roots)
+            // The system roots must come from a source that holds the full set, in priority order:
+            //   1. /etc/ssl/cert.pem                  (Homebrew / Xcode CLT; absent on clean Macs)
+            //   2. SystemRootCertificates.keychain    (every macOS, clean or otherwise)
+            // The login keychain only adds to them; on its own it is never the system roots.
             var systemRoots = ""
             var source = "none"
 
             if let systemCA = try? String(contentsOfFile: "/etc/ssl/cert.pem", encoding: .utf8),
-               !systemCA.isEmpty {
+               FileSystemPaths.certificateCount(inPEM: systemCA) >= FileSystemPaths.minimumSystemRootCount {
                 systemRoots = systemCA
                 source = "/etc/ssl/cert.pem"
             } else {
-                log.info("[Launch] /etc/ssl/cert.pem unavailable (no Xcode CLT/Homebrew); falling back to keychain")
-                // Run security directly (not via CommandRunner, which throws on non-zero exit) so a
-                // non-zero status does not silently abort root extraction.
-                systemRoots = runSecurityFindCerts(keychain: "/System/Library/Keychains/SystemRootCertificates.keychain")
-                if !systemRoots.isEmpty {
+                log.info("[Launch] /etc/ssl/cert.pem missing or incomplete; falling back to the system keychain")
+                let keychainRoots = runSecurityFindCerts(keychain: "/System/Library/Keychains/SystemRootCertificates.keychain")
+                if FileSystemPaths.certificateCount(inPEM: keychainRoots) >= FileSystemPaths.minimumSystemRootCount {
+                    systemRoots = keychainRoots
                     source = "SystemRootCertificates.keychain"
                 }
             }
 
-            // Supplement (or fall back to) the login keychain for user/enterprise-installed roots.
+            let rootCount = FileSystemPaths.certificateCount(inPEM: systemRoots)
+            log.info("[Launch] System root CAs obtained: source=\(source) count=\(rootCount)")
+
             if systemRoots.isEmpty {
-                let loginRoots = runSecurityFindCerts(keychain: "\(NSHomeDirectory())/Library/Keychains/login.keychain-db")
-                if !loginRoots.isEmpty {
-                    systemRoots = loginRoots
-                    source = "login.keychain-db"
-                }
+                // No complete system root set: write nothing and leave an existing bundle
+                // untouched. A partial bundle would break every real HTTPS request.
+                log.error("[Launch] No complete system root CAs obtained; combined CA bundle left untouched")
             } else {
+                // The login keychain only supplements the roots (user / enterprise installed).
                 let loginRoots = runSecurityFindCerts(keychain: "\(NSHomeDirectory())/Library/Keychains/login.keychain-db")
                 if !loginRoots.isEmpty {
                     systemRoots += "\n" + loginRoots
                     source += " + login.keychain-db"
                 }
-            }
 
-            let rootCount = systemRoots.components(separatedBy: "-----BEGIN CERTIFICATE-----").count - 1
-            log.info("[Launch] System root CAs obtained: source=\(source) count=\(rootCount)")
-
-            if !systemRoots.isEmpty {
                 let combined = systemRoots + "\n" + goproxyCA
                 do {
                     try combined.write(toFile: combinedCAPath, atomically: true, encoding: .utf8)
-                    log.info("[Launch] Combined CA bundle written (path=\(combinedCAPath))")
+                    log.info("[Launch] Combined CA bundle written (source=\(source), certs=\(FileSystemPaths.certificateCount(inPEM: combined)))")
                 } catch {
                     log.error("[Launch] Failed to write combined CA bundle: \(error.localizedDescription)")
                 }
-            } else {
-                // No system roots obtainable — do NOT write a goproxy-only bundle. See note above.
-                log.error("[Launch] Could not obtain system root CAs from any source; SSL_CERT_FILE left unset so Go uses the OS trust store")
             }
         }
 
@@ -243,30 +240,26 @@ final class LaunchService {
         }
     }
 
-    /// Run `security find-certificate -a -p <keychain>` and return its PEM output.
-    /// Uses Process directly so a non-zero exit does not throw (unlike CommandRunner).
+    /// Run `security find-certificate -a -p <keychain>` and return its PEM output,
+    /// or an empty string when the command fails or times out.
+    ///
+    /// Goes through `CommandRunner`: its concurrent pipe readers handle the ~240KB the
+    /// system keychain prints, which used to deadlock a hand-written `Process`.
     private func runSecurityFindCerts(keychain: String) -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["find-certificate", "-a", "-p", keychain]
-        let stdout = Pipe()
-        let stderr = Pipe()
-        process.standardOutput = stdout
-        process.standardError = stderr
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            log.error("[Launch] security find-certificate failed for \(keychain): \(error.localizedDescription)")
+        guard let result = CommandRunner.captureIfAvailable(
+            "/usr/bin/security",
+            ["find-certificate", "-a", "-p", keychain],
+            timeout: 30
+        ) else {
+            log.error("[Launch] security find-certificate failed or timed out for \(keychain)")
             return ""
         }
-        if process.terminationStatus != 0 {
-            let msg = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            log.error("[Launch] security find-certificate exited \(process.terminationStatus) for \(keychain)\(msg.isEmpty ? "" : ": \(msg)")")
+        if result.status != 0 {
+            let msg = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            log.error("[Launch] security find-certificate exited \(result.status) for \(keychain)\(msg.isEmpty ? "" : ": \(msg)")")
             return ""
         }
-        return String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        return result.stdout
     }
 
     /// 清理应用的隔离属性，避免每次启动都需要输入密码
@@ -444,11 +437,9 @@ final class LaunchService {
 
     private func requestGracefulQuit(bundleIdentifier: String) {
         let script = "tell application id \"\(bundleIdentifier)\" to quit"
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
-        try? process.run()
-        process.waitUntilExit()
+        // osascript waits for the app to answer the quit request; an app that hangs would
+        // stall the whole stop flow. The cap leaves the force-kill to the caller.
+        _ = CommandRunner.captureIfAvailable("/usr/bin/osascript", ["-e", script], timeout: 15)
     }
 
     // MARK: - CLI process management
@@ -458,27 +449,22 @@ final class LaunchService {
 
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = FileSystemPaths.patchedCLIWrapper
-                process.arguments = FileSystemPaths.activeApp.cliVersionArgs
-
                 var env = ProcessInfo.processInfo.environment
                 env.removeValue(forKey: "DYLD_INSERT_LIBRARIES")
                 env.removeValue(forKey: "ANTIGRAVITY_CONFIG")
-                process.environment = env
 
-                let pipe = Pipe()
-                process.standardOutput = pipe
-                process.standardError = pipe
-
+                // Through CommandRunner: a failing CLI can print a whole stderr stack, more
+                // than a pipe holds, and the 60s cap keeps a hung CLI from stalling the test.
                 do {
-                    try process.run()
-                    process.waitUntilExit()
+                    let result = try CommandRunner.capture(
+                        FileSystemPaths.patchedCLIWrapper.path,
+                        FileSystemPaths.activeApp.cliVersionArgs,
+                        timeout: 60,
+                        environment: env
+                    )
+                    let output = (result.stdout + result.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
 
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    let output = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-
-                    if process.terminationStatus == 0 {
+                    if result.status == 0 {
                         continuation.resume(returning: output)
                     } else {
                         continuation.resume(throwing: LaunchError.cliSmokeTestFailed(output))

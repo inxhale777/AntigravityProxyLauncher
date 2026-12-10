@@ -135,6 +135,26 @@ enum FileSystemPaths {
     static let patchLogFile = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".config/antigravity/patch.log")
 
+    /// The fewest certificates a combined CA bundle must hold to count as complete.
+    ///
+    /// Apple's own system roots number well over a hundred. A bundle clearly below that
+    /// holds only the user's own certificates from `login.keychain-db`, and trusting it
+    /// breaks every real HTTPS request: the first to fail in a Go component is
+    /// `oauth2.googleapis.com/token`, with
+    /// `x509: certificate signed by unknown authority`.
+    static let minimumSystemRootCount = 100
+
+    /// Number of certificates in a PEM text.
+    static func certificateCount(inPEM text: String) -> Int {
+        text.components(separatedBy: "-----BEGIN CERTIFICATE-----").count - 1
+    }
+
+    /// Number of certificates in a PEM file (0 when the file is missing or unreadable).
+    static func certificateCount(inFileAt path: String) -> Int {
+        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return 0 }
+        return certificateCount(inPEM: content)
+    }
+
     // MARK: - CLI-specific paths
 
     static var patchedCLIDir: URL {
